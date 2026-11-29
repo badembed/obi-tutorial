@@ -20,51 +20,88 @@ def quantize_obq(
 
     weights = original_weights.astype(float, copy=True)
     original_outputs = input_matrix @ weights
-    print(f'DBG: original_outputs = {original_outputs}')
+    sample_count = input_matrix.shape[0]
+    print(f"Original outputs = {original_outputs}")
 
-    # Rows are input examples. This is the Hessian of the mean squared output error.
-    hessian = (2.0 / input_matrix.shape[0]) * (input_matrix.T @ input_matrix)
-    print("Hessian of the mean squared output error:")
-    print(np.array2string(hessian, precision=3))
+    # 1. Rows of X are input examples. H is for the sum of squared output errors.
+    input_products = input_matrix.T @ input_matrix
+    hessian = 2.0 * input_products
+    print("\n1. Compute the Hessian")
+    print(f"X.T @ X =\n{input_products}")
+    print(f"H = 2 * (X.T @ X) =\n{hessian}")
 
     free_indices = list(range(weights.size))
     for iteration in range(1, weights.size + 1):
-        # Fixed weights can no longer move. Invert only the free part of H.
+        free_names = ", ".join(f"w{index + 1}" for index in free_indices)
+        print(f"\nIteration {iteration} (free weights: {free_names})")
+
+        # 2. Keep the rows and columns of the weights that can still move.
         free_hessian = hessian[np.ix_(free_indices, free_indices)]
         inverse_hessian = np.linalg.inv(free_hessian)
         inverse_diagonal = np.diag(inverse_hessian)
-        print(f'DBG{iteration}: free_hessian={free_hessian}, inverse_hessian={inverse_hessian}, inverse_diagonal={inverse_diagonal}')
+        print("2. Invert the Hessian for the free weights")
+        print(f"H_free =\n{free_hessian}")
+        print(f"H_free_inv = inverse(H_free) =\n{np.array2string(inverse_hessian, precision=5)}")
 
         free_weights = weights[free_indices]
         rounded = np.array(
             [quantize(float(weight), grid_step) for weight in free_weights]
         )
         rounding_changes = rounded - free_weights
-        print(f'DBG{iteration}: free_weights={free_weights}, rounded={rounded}, rounding_changes={rounding_changes}')
 
         # Each score includes the best possible adjustment to the other free weights.
-        error_increases = 0.5 * rounding_changes**2 / inverse_diagonal
-        selected_position = int(np.argmin(error_increases))
+        squared_error_increases = 0.5 * rounding_changes**2 / inverse_diagonal
+        mse_increases = squared_error_increases / sample_count
+        selected_position = int(np.argmin(mse_increases))
         weight_index = free_indices[selected_position]
 
-        print(f"\nIteration {iteration}")
-        print(f"{'Weight':>6} {'Current':>9} {'Grid point':>11} {'MSE increase':>14}")
+        print("\nChoose the weight with the smallest MSE increase after compensation")
+        print("MSE increase = 0.5 * shift^2 / H_free_inv[q, q] / number of inputs")
+        print(
+            f"{'Weight':>6} {'Current':>9} {'Grid point':>11} "
+            f"{'Shift':>9} {'MSE increase':>14}"
+        )
         for position, index in enumerate(free_indices):
             weight_name = f"w{index + 1}"
             print(
                 f"{weight_name:>6} {free_weights[position]:9.4f} "
-                f"{rounded[position]:11.4f} {error_increases[position]:14.5f}"
+                f"{rounded[position]:11.4f} {rounding_changes[position]:+9.4f} "
+                f"{mse_increases[position]:14.5f}"
             )
+        print(f"Selected w{weight_index + 1}")
 
-        # Scale the selected column so the chosen weight lands on its grid point.
-        scale = rounding_changes[selected_position] / inverse_diagonal[selected_position]
-        adjustments = scale * inverse_hessian[:, selected_position]
-        weights[free_indices] += adjustments
-        weights[weight_index] = rounded[selected_position]
+        # 3. Only the chosen weight q has a gradient change. The other free weights
+        # are adjusted to minimize the error once q is fixed.
+        rounding_change = rounding_changes[selected_position]
+        inverse_entry = inverse_diagonal[selected_position]
+        unit_vector = np.zeros(free_weights.size, dtype=int)
+        unit_vector[selected_position] = 1
+        # Multiplying by e_q places the scalar at q and leaves all other entries zero.
+        gradient_change = np.zeros_like(free_weights)
+        gradient_change[selected_position] = rounding_change / inverse_entry
+        print("\n3. Build the gradient change g")
+        print(f"e_q = {unit_vector} (1 at the position of w{weight_index + 1})")
+        print(
+            "g = (grid point - current weight) / H_free_inv[q, q] * e_q\n"
+            f"  = ({rounding_change:.5f} / {inverse_entry:.5f}) * {unit_vector}"
+            f" = {np.array2string(gradient_change, precision=5)}"
+        )
 
+        # 4. Convert the gradient change into a weight change. At q this is
+        # exactly the rounding change. The other entries are the compensation.
+        delta_weights = inverse_hessian @ gradient_change
+        delta_display = np.array2string(delta_weights, precision=5)
+        print("\n4. Compute the weight changes")
+        print(f"delta_w = H_free_inv @ g = {delta_display}")
+
+        # 5. Update the free weights and store the exact grid point for q.
+        updated_free_weights = free_weights + delta_weights
+        updated_free_weights[selected_position] = rounded[selected_position]
+        weights[free_indices] = updated_free_weights
+        print("\n5. Update the weights")
+        print(f"w_free_new = w_free + delta_w = {free_weights} + {delta_display}")
+        print(f"           = {np.array2string(updated_free_weights, precision=5)}")
         print(f"Fix w{weight_index + 1} at {weights[weight_index]:.4f}")
-        for index, adjustment in zip(free_indices, adjustments, strict=True):
-            print(f"  w{index + 1}: {adjustment:+.4f} -> {weights[index]:.4f}")
         free_indices.pop(selected_position)
 
         output_error = input_matrix @ weights - original_outputs
